@@ -24,6 +24,7 @@ struct ik_gpu {
     const ds4_model *m;
     uint32_t cap, chunk, pos, max_want;
     uint32_t rows[IK_NSLOT];
+    bool global_kv_head_major;
     ds4_gpu_tensor *k[IK_NSLOT], *v[IK_NSLOT], *conv[IK_NSLOT];
     ds4_gpu_tensor *streams, *mixed, *ibuf[3], *Q, *Kp, *Vp, *Rr, *sink, *gate, *dk, *dv, *Kc, *Vc, *O, *ap, *a, *fm, *h, *f, *fc;
     ds4_gpu_tensor *rlogits, *picks, *wts, *lists, *counts, *tiles, *ac, *yd;
@@ -110,6 +111,9 @@ static ik_gpu *ikg_new_ex(const ds4_inkling2 *w, uint32_t cap, uint32_t chunk, u
     ik_gpu *g = xcalloc(1, sizeof(*g));
     g_ikg_alloc_bytes = 0;
     g->w = w; g->m = w->m; g->cap = cap; g->chunk = chunk; g->max_want = max_want;
+    g->global_kv_head_major = cfg == &ik_small && !scratch_only &&
+                              ds4_inkling2_env_flag("DS4_INKLING2_GLOBAL_KV_HEAD_MAJOR");
+    if (g->global_kv_head_major) fprintf(stderr, "ds4: inkling2 gpu: global KV uses head-major storage\n");
     ikg_estimate(cfg, cap, chunk, max_want, &g->bytes_state, &g->bytes_scratch);
     if (scratch_only) g->bytes_state = 0;
     if (!scratch_only) fprintf(stderr, "ds4: inkling2 gpu: context %u, chunk %u: K/V + conv state %.1f MiB, scratch %.1f MiB (weights are mapped from the file)\n",
@@ -391,10 +395,10 @@ static int ikg_visit(ikg_run *r, int slot, int ip, int x_idx, bool has_msg) {
         for (uint32_t t = 0; t < n; t++) {
             const ik_gpu *gt = r->gs[t];
             IKG_CHECK(r, ds4_gpu_ik_kv_store(IKG_REFO(g->Kc, (uint64_t)t * IK_HK * IK_D * 4), IKG_REFO(g->Vc, (uint64_t)t * IK_HK * IK_D * 4),
-                                             IKG_REF(gt->k[slot]), IKG_REF(gt->v[slot]), gt->pos, gt->rows[slot], 1));
+                                             IKG_REF(gt->k[slot]), IKG_REF(gt->v[slot]), gt->pos, gt->rows[slot], 1, global && gt->global_kv_head_major));
         }
     } else
-    IKG_CHECK(r, ds4_gpu_ik_kv_store(IKG_REF(g->Kc), IKG_REF(g->Vc), IKG_REF(g->k[slot]), IKG_REF(g->v[slot]), r->p0, g->rows[slot], n));
+    IKG_CHECK(r, ds4_gpu_ik_kv_store(IKG_REF(g->Kc), IKG_REF(g->Vc), IKG_REF(g->k[slot]), IKG_REF(g->v[slot]), r->p0, g->rows[slot], n, global && g->global_kv_head_major));
     /* 6./7. attention (output gate included), projection, post conv */
     if (r->gs) {
         for (uint32_t t = 0; t < n; t++) {
@@ -403,12 +407,12 @@ static int ikg_visit(ikg_run *r, int slot, int ip, int x_idx, bool has_msg) {
                                          IKG_REFO(g->Rr, (uint64_t)t * cfg->heads * IK_R * 4), IKG_REFO(g->sink, (uint64_t)t * cfg->heads * 4),
                                          IKG_REFO(g->gate, (uint64_t)t * cfg->heads * IK_D * 4), ikg_w(g, L->rel_bias),
                                          IKG_REF(gt->k[slot]), IKG_REF(gt->v[slot]), gt->pos, gt->rows[slot], !global, 1,
-                                         IKG_REF(g->apart), g->apart_splits));
+                                         IKG_REF(g->apart), g->apart_splits, global && gt->global_kv_head_major));
         }
     } else
     IKG_CHECK(r, ds4_gpu_ik_attn(IKG_REF(g->O), IKG_REF(g->Q), IKG_REF(g->Rr), IKG_REF(g->sink), IKG_REF(g->gate), ikg_w(g, L->rel_bias),
                                  IKG_REF(g->k[slot]), IKG_REF(g->v[slot]), r->p0, g->rows[slot], !global, n,
-                                 IKG_REF(g->apart), g->apart_splits));
+                                 IKG_REF(g->apart), g->apart_splits, global && g->global_kv_head_major));
     {
         int rc = 2;
         if (ds4_gpu_ik_fast1(n)) {

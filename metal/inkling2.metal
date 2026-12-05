@@ -1469,7 +1469,14 @@ kernel void kernel_ik_qr_prep(constant ikm_qr_args &a [[buffer(0)]],
 
 /* K: l2 clip then half into the cache; V: rms norm then half.  Row = (p0 + t) % rows. */
 struct ikm_kv_args { uint n_tokens, p0, rows, pad; };
-kernel void kernel_ik_kv_store(constant ikm_kv_args &a [[buffer(0)]],
+
+template<bool head_major>
+inline ulong ikm_kv_offset(uint row, uint head, uint rows) {
+    return (head_major ? (ulong)head * rows + row : (ulong)row * IKM_HK + head) * IKM_D;
+}
+
+template<bool head_major>
+kernel void ikm_kv_store(constant ikm_kv_args &a [[buffer(0)]],
                                device const float *Kc   [[buffer(1)]],
                                device const float *Vc   [[buffer(2)]],
                                device half *kcache      [[buffer(3)]],
@@ -1479,7 +1486,8 @@ kernel void kernel_ik_kv_store(constant ikm_kv_args &a [[buffer(0)]],
     const uint g = tg.x, t = tg.y;
     if (t >= a.n_tokens) return;
     const ulong src = ((ulong)t * IKM_HK + g) * IKM_D;
-    const ulong dst = ((ulong)((a.p0 + t) % a.rows) * IKM_HK + g) * IKM_D;
+    const uint row = head_major ? a.p0 + t : (a.p0 + t) % a.rows;
+    const ulong dst = ikm_kv_offset<head_major>(row, g, a.rows);
     float4 k = ((device const float4 *)(Kc + src))[lane];
     float4 v = ((device const float4 *)(Vc + src))[lane];
     const float kn = precise::sqrt(simd_sum(dot(k, k)));
@@ -1492,10 +1500,15 @@ kernel void kernel_ik_kv_store(constant ikm_kv_args &a [[buffer(0)]],
     ((device half4 *)(vcache + dst))[lane] = ikm_finite_h4(half4(v));
 }
 
+typedef decltype(ikm_kv_store<false>) ikm_kv_store_t;
+template [[host_name("kernel_ik_kv_store")]] kernel ikm_kv_store_t ikm_kv_store<false>;
+template [[host_name("kernel_ik_kv_store_head_major")]] kernel ikm_kv_store_t ikm_kv_store<true>;
+
 /* O[t][h] = softmax(q.k/sqrt(D) + rel_bias(distance) - sink, virtual key logit 0 value 0) . V, times sigmoid(gate).
  * One threadgroup (256 threads) per (head, token); keys in blocks of 256 with an online softmax. */
 struct ikm_attn_args { uint n_tokens, p0, rows, local; };
-kernel void kernel_ik_attn(constant ikm_attn_args &a [[buffer(0)]],
+template<bool head_major>
+kernel void ikm_attn(constant ikm_attn_args &a [[buffer(0)]],
                            device const float *Q     [[buffer(1)]],
                            device const float *R     [[buffer(2)]],
                            device const float *sink  [[buffer(3)]],
@@ -1527,7 +1540,7 @@ kernel void kernel_ik_attn(constant ikm_attn_args &a [[buffer(0)]],
             const uint d = p - k;
             float b = 0.0f;
             if (d < IKM_EXTENT) for (uint j = 0; j < IKM_R; j++) b = fma(r_s[j], relb[d * IKM_R + j], b);
-            device const half4 *kr = (device const half4 *)(K + (ulong)(k % a.rows) * IKM_HK * IKM_D + g * IKM_D);
+            device const half4 *kr = (device const half4 *)(K + ikm_kv_offset<head_major>(head_major ? k : k % a.rows, g, a.rows));
             float dt = 0.0f;
             for (uint i = 0; i < IKM_D / 4; i++) {
                 const float4 kv = float4(kr[i]);
@@ -1557,7 +1570,7 @@ kernel void kernel_ik_attn(constant ikm_attn_args &a [[buffer(0)]],
         const uint nk = min(256u, p - kb + 1u);
         #pragma clang loop unroll_count(16)
         for (uint kk = half_id; kk < nk; kk += 2)
-            acc = fma(sc[kk], (float)V[(ulong)((kb + kk) % a.rows) * IKM_HK * IKM_D + g * IKM_D + jj], acc);
+            acc = fma(sc[kk], (float)V[ikm_kv_offset<head_major>(head_major ? kb + kk : (kb + kk) % a.rows, g, a.rows) + jj], acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (half_id == 1) part[jj] = acc;
@@ -1569,6 +1582,10 @@ kernel void kernel_ik_attn(constant ikm_attn_args &a [[buffer(0)]],
     }
 }
 
+
+typedef decltype(ikm_attn<false>) ikm_attn_t;
+template [[host_name("kernel_ik_attn")]] kernel ikm_attn_t ikm_attn<false>;
+template [[host_name("kernel_ik_attn_head_major")]] kernel ikm_attn_t ikm_attn<true>;
 
 /* Decode attention over a long context (one token, global slot): the keys are split over nsplit threadgroups per head so the GPU is
  * filled (the plain kernel above uses 24 threadgroups, each walking every key).  Each split runs the same online softmax over its
@@ -1588,7 +1605,7 @@ typedef void (ikm_attn_split_t)(constant ikm_attn_split_args &a [[buffer(0)]],
                                  uint  sgi  [[simdgroup_index_in_threadgroup]],
                                  uint  lane [[thread_index_in_simdgroup]]);
 
-template<bool linear>
+template<bool linear, bool head_major>
 kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
                                  device const float *Q     [[buffer(1)]],
                                  device const float *R     [[buffer(2)]],
@@ -1621,7 +1638,7 @@ kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
             const uint d = p - k;
             float b = 0.0f;
             if (d < IKM_EXTENT) for (uint j = 0; j < IKM_R; j++) b = fma(r_s[j], relb[d * IKM_R + j], b);
-            device const half4 *kr = (device const half4 *)(K + (ulong)(linear ? k : k % a.rows) * IKM_HK * IKM_D + g * IKM_D);
+            device const half4 *kr = (device const half4 *)(K + ikm_kv_offset<head_major>(linear ? k : k % a.rows, g, a.rows));
             float dt = 0.0f;
             for (uint i = 0; i < IKM_D / 4; i++) {
                 const float4 kv = float4(kr[i]);
@@ -1651,7 +1668,7 @@ kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
         const uint nk = min(256u, kend - kb);
         #pragma clang loop unroll_count(16)
         for (uint kk = half_id; kk < nk; kk += 2)
-            acc = fma(sc[kk], (float)V[(ulong)(linear ? kb + kk : (kb + kk) % a.rows) * IKM_HK * IKM_D + g * IKM_D + jj], acc);
+            acc = fma(sc[kk], (float)V[ikm_kv_offset<head_major>(linear ? kb + kk : (kb + kk) % a.rows, g, a.rows) + jj], acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (half_id == 1) accp[jj] = acc;
@@ -1663,8 +1680,9 @@ kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
     }
 }
 
-template [[host_name("kernel_ik_attn_split")]] kernel ikm_attn_split_t ikm_attn_split<false>;
-template [[host_name("kernel_ik_attn_split_linear")]] kernel ikm_attn_split_t ikm_attn_split<true>;
+template [[host_name("kernel_ik_attn_split")]] kernel ikm_attn_split_t ikm_attn_split<false, false>;
+template [[host_name("kernel_ik_attn_split_linear")]] kernel ikm_attn_split_t ikm_attn_split<true, false>;
+template [[host_name("kernel_ik_attn_split_head_major")]] kernel ikm_attn_split_t ikm_attn_split<true, true>;
 
 kernel void kernel_ik_attn_reduce(constant ikm_attn_split_args &a [[buffer(0)]],
                                   device const float *part [[buffer(1)]],
@@ -1691,7 +1709,8 @@ kernel void kernel_ik_attn_reduce(constant ikm_attn_split_args &a [[buffer(0)]],
 /* Prefill attention on simdgroup matrices (flash style): one threadgroup = one KV head x 8 consecutive tokens, one simdgroup per
  * query head of the group (three), 8 query rows each.  Q and the softmax weights are rounded to half for the matrix products (K and V
  * are half already), everything else is f32.  The ring buffer must hold a multiple of 8 rows so an 8-key tile never wraps. */
-kernel void kernel_ik_attn_mma(constant ikm_attn_args &a [[buffer(0)]],
+template<bool head_major>
+kernel void ikm_attn_mma(constant ikm_attn_args &a [[buffer(0)]],
                                device const float *Q     [[buffer(1)]],
                                device const float *R     [[buffer(2)]],
                                device const float *sink  [[buffer(3)]],
@@ -1734,11 +1753,11 @@ kernel void kernel_ik_attn_mma(constant ikm_attn_args &a [[buffer(0)]],
             const uint key0 = kb + kt * 8u;
             simdgroup_float8x8 sm = make_filled_simdgroup_matrix<float, 8>(0.0f);
             if (key0 <= p_last) {
-                device const half *kp = K + (ulong)(key0 % a.rows) * (IKM_HK * IKM_D) + g * IKM_D;
+                device const half *kp = K + ikm_kv_offset<head_major>(head_major ? key0 : key0 % a.rows, g, a.rows);
                 for (uint c = 0; c < 16; c++) {
                     simdgroup_half8x8 qa, kk;
                     simdgroup_load(qa, qh[sg] + c * 8u, 128);
-                    simdgroup_load(kk, kp + c * 8u, IKM_HK * IKM_D, ulong2(0, 0), true);
+                    simdgroup_load(kk, kp + c * 8u, head_major ? IKM_D : IKM_HK * IKM_D, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(sm, qa, kk, sm);
                 }
             }
@@ -1783,10 +1802,10 @@ kernel void kernel_ik_attn_mma(constant ikm_attn_args &a [[buffer(0)]],
             if (key0 > p_last) break;
             simdgroup_half8x8 pt;
             simdgroup_load(pt, sP[sg] + kt * 8u, 32);
-            device const half *vp = V + (ulong)(key0 % a.rows) * (IKM_HK * IKM_D) + g * IKM_D;
+            device const half *vp = V + ikm_kv_offset<head_major>(head_major ? key0 : key0 % a.rows, g, a.rows);
             for (uint j = 0; j < 16; j++) {
                 simdgroup_half8x8 vb;
-                simdgroup_load(vb, vp + j * 8u, IKM_HK * IKM_D);
+                simdgroup_load(vb, vp + j * 8u, head_major ? IKM_D : IKM_HK * IKM_D);
                 simdgroup_multiply_accumulate(Oa[j], pt, vb, Oa[j]);
             }
         }
@@ -1805,6 +1824,10 @@ kernel void kernel_ik_attn_mma(constant ikm_attn_args &a [[buffer(0)]],
 }
 
 /* ------------------------------------------------------------------------- */
+typedef decltype(ikm_attn_mma<false>) ikm_attn_mma_t;
+template [[host_name("kernel_ik_attn_mma")]] kernel ikm_attn_mma_t ikm_attn_mma<false>;
+template [[host_name("kernel_ik_attn_mma_head_major")]] kernel ikm_attn_mma_t ikm_attn_mma<true>;
+
 /* Embedding, adds, output                                                   */
 /* ------------------------------------------------------------------------- */
 

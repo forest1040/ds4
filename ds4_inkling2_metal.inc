@@ -332,17 +332,19 @@ int ds4_gpu_ik_qr_prep(ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gpu_ik_w qclip, d
 }
 
 int ds4_gpu_ik_kv_store(ds4_gpu_ik_ref Kc, ds4_gpu_ik_ref Vc, ds4_gpu_ik_ref kcache, ds4_gpu_ik_ref vcache,
-                        uint32_t p0, uint32_t rows, uint32_t n) {
+                        uint32_t p0, uint32_t rows, uint32_t n, bool head_major) {
+    if (head_major && (!ikm_shape.small || (uint64_t)p0 + n > rows)) return 0;
     struct { uint32_t n_tokens, p0, rows, pad; } args = { n, p0, rows, 0 };
     ikm_bind b[4];
     if (!ikm_ref(&b[0], Kc, (uint64_t)n * 1024 * 4, "kv Kc") || !ikm_ref(&b[1], Vc, (uint64_t)n * 1024 * 4, "kv Vc") ||
         !ikm_ref(&b[2], kcache, (uint64_t)rows * 1024 * 2, "k cache") || !ikm_ref(&b[3], vcache, (uint64_t)rows * 1024 * 2, "v cache")) return 0;
-    return ikm_dispatch("kernel_ik_kv_store", &args, sizeof(args), b, 4, MTLSizeMake(8, n, 1), MTLSizeMake(32, 1, 1));
+    return ikm_dispatch(head_major ? "kernel_ik_kv_store_head_major" : "kernel_ik_kv_store", &args, sizeof(args), b, 4, MTLSizeMake(8, n, 1), MTLSizeMake(32, 1, 1));
 }
 
 int ds4_gpu_ik_attn(ds4_gpu_ik_ref O, ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gpu_ik_ref sink, ds4_gpu_ik_ref gate,
                     ds4_gpu_ik_w relb, ds4_gpu_ik_ref kcache, ds4_gpu_ik_ref vcache,
-                    uint32_t p0, uint32_t rows, int local, uint32_t n, ds4_gpu_ik_ref part, uint32_t part_splits) {
+                    uint32_t p0, uint32_t rows, int local, uint32_t n, ds4_gpu_ik_ref part, uint32_t part_splits, bool head_major) {
+    if (head_major && (!ikm_shape.small || local || (uint64_t)p0 + n > rows)) return 0;
     struct { uint32_t n_tokens, p0, rows, local; } args = { n, p0, rows, local != 0 };
     ikm_bind b[8];
     if (!ikm_ref(&b[0], Q, (uint64_t)n * ikm_shape.heads * 128 * 4, "attn Q") || !ikm_ref(&b[1], R, (uint64_t)n * ikm_shape.heads * 16 * 4, "attn R") ||
@@ -365,7 +367,9 @@ int ds4_gpu_ik_attn(ds4_gpu_ik_ref O, ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gp
         rb[0] = sb[6]; rb[1] = b[3]; rb[2] = b[7];
         const char *split_kernel = "kernel_ik_attn_split";
         /* Global slots use absolute positions when all keys fit in the cache. */
-        if (ikm_shape.small && !local && p0 < rows &&
+        if (head_major) {
+            split_kernel = "kernel_ik_attn_split_head_major";
+        } else if (ikm_shape.small && !local && p0 < rows &&
             ds4_gpu_device_name_contains("M3 Ultra") &&
             !ds4_inkling2_env_flag("DS4_INKLING2_GLOBAL_SPLIT_OFF") &&
             ikm_get_pipeline("kernel_ik_attn_split_linear")) {
@@ -375,8 +379,8 @@ int ds4_gpu_ik_attn(ds4_gpu_ik_ref O, ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gp
                ikm_dispatch("kernel_ik_attn_reduce", &sa, sizeof(sa), rb, 3, MTLSizeMake(ikm_shape.heads, 1, 1), MTLSizeMake(128, 1, 1));
     }
     if (n > 8 && !ikm_exact() && (rows % 8u) == 0 && !ikm_attn_scalar())   /* prefill: simdgroup-matrix attention */
-        return ikm_dispatch("kernel_ik_attn_mma", &args, sizeof(args), b, 8, MTLSizeMake(8, IKM_CEIL(n, 8u), ikm_shape.heads / 24u), MTLSizeMake(96, 1, 1));
-    return ikm_dispatch("kernel_ik_attn", &args, sizeof(args), b, 8, MTLSizeMake(ikm_shape.heads, n, 1), MTLSizeMake(256, 1, 1));
+        return ikm_dispatch(head_major ? "kernel_ik_attn_mma_head_major" : "kernel_ik_attn_mma", &args, sizeof(args), b, 8, MTLSizeMake(8, IKM_CEIL(n, 8u), ikm_shape.heads / 24u), MTLSizeMake(96, 1, 1));
+    return ikm_dispatch(head_major ? "kernel_ik_attn_head_major" : "kernel_ik_attn", &args, sizeof(args), b, 8, MTLSizeMake(ikm_shape.heads, n, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_ik_router(ds4_gpu_ik_ref picks, ds4_gpu_ik_ref wts, ds4_gpu_ik_ref logits, ds4_gpu_ik_w bias,

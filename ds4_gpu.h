@@ -3905,10 +3905,10 @@ int ds4_gpu_ik_conv(ds4_gpu_ik_ref out, ds4_gpu_ik_ref x, ds4_gpu_ik_ref tail, d
 int ds4_gpu_ik_qr_prep(ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gpu_ik_w qclip, ds4_gpu_ik_w rclip, ds4_gpu_ik_ref tau,
                        int global, uint32_t n);
 int ds4_gpu_ik_kv_store(ds4_gpu_ik_ref Kc, ds4_gpu_ik_ref Vc, ds4_gpu_ik_ref kcache, ds4_gpu_ik_ref vcache,
-                        uint32_t p0, uint32_t rows, uint32_t n);
+                        uint32_t p0, uint32_t rows, uint32_t n, bool head_major);
 int ds4_gpu_ik_attn(ds4_gpu_ik_ref O, ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gpu_ik_ref sink, ds4_gpu_ik_ref gate,
                     ds4_gpu_ik_w relb, ds4_gpu_ik_ref kcache, ds4_gpu_ik_ref vcache,
-                    uint32_t p0, uint32_t rows, int local, uint32_t n, ds4_gpu_ik_ref part, uint32_t part_splits);
+                    uint32_t p0, uint32_t rows, int local, uint32_t n, ds4_gpu_ik_ref part, uint32_t part_splits, bool head_major);
 int ds4_gpu_ik_router(ds4_gpu_ik_ref picks, ds4_gpu_ik_ref wts, ds4_gpu_ik_ref logits, ds4_gpu_ik_w bias,
                       ds4_gpu_ik_ref forced, uint32_t force_ntok, uint32_t slot, uint32_t p0, uint32_t n);
 int ds4_gpu_ik_moe_lists(ds4_gpu_ik_ref lists, ds4_gpu_ik_ref counts, ds4_gpu_ik_ref picks, ds4_gpu_ik_ref tiles, uint32_t n);

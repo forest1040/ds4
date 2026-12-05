@@ -1001,6 +1001,47 @@ static int iks_rows_io(FILE *fp, ds4_gpu_tensor *t, uint32_t rows, uint64_t p0, 
     return 0;
 }
 
+/* Global tensors can be head-major in Metal. Disk payloads remain position-major. */
+static int iks_kv_io(FILE *fp, const ik_gpu *g, int slot, ds4_gpu_tensor *t, uint64_t p0, uint64_t count,
+                     bool save, uint8_t *buf, uint64_t *hash, uint64_t *remaining, char *err, size_t errlen) {
+    const uint32_t rows = g->rows[slot];
+    if (!g->global_kv_head_major || !ik_layer_is_global(ik_slot_layer(g->w->cfg, slot)))
+        return iks_rows_io(fp, t, rows, p0, count, save, buf, hash, remaining, err, errlen);
+
+    const size_t head_bytes = IK_D * 2, row_bytes = IK_HK * head_bytes;
+    /* Keep the same position-major block boundaries, including for the payload checksum. */
+    const size_t batch_rows = IKS_IO_CHUNK / row_bytes;
+    uint8_t *storage = ds4_gpu_tensor_contents(t);
+    if (!storage || ds4_gpu_tensor_bytes(t) < (uint64_t)rows * row_bytes || p0 > rows || count > rows - p0)
+        return iks_fail(err, errlen, "invalid global KV tensor or row range");
+    while (count) {
+        const size_t batch = count < batch_rows ? (size_t)count : batch_rows;
+        const size_t bytes = batch * row_bytes;
+        if (!save) {
+            const int rc = payload_read_bytes(fp, buf, bytes, remaining, err, errlen);
+            if (rc) return rc;
+            *hash = iks_hash_block(*hash, buf, bytes);
+        }
+        for (size_t h = 0; h < IK_HK; h++) {
+            uint8_t *head = storage + (h * (uint64_t)rows + p0) * head_bytes;
+            for (size_t row = 0; row < batch; row++) {
+                uint8_t *disk = buf + row * row_bytes + h * head_bytes;
+                uint8_t *gpu = head + row * head_bytes;
+                if (save) memcpy(disk, gpu, head_bytes);
+                else memcpy(gpu, disk, head_bytes);
+            }
+        }
+        if (save) {
+            const int rc = payload_write_bytes(fp, buf, bytes, err, errlen);
+            if (rc) return rc;
+            *hash = iks_hash_block(*hash, buf, bytes);
+        }
+        p0 += batch;
+        count -= batch;
+    }
+    return 0;
+}
+
 static int iks_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (!iks_state_is_live(s)) return iks_fail(err, errlen, "session has no live state to save (rewound or stale)");
     ik_gpu *g = s->ikg;
@@ -1028,8 +1069,8 @@ static int iks_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) 
         if (!ds4_gpu_tensor_read(g->conv[sl], 0, buf, cb)) { rc = iks_fail(err, errlen, "failed to read accelerator session tensor"); break; }
         hash = iks_hash_block(hash, buf, (size_t)cb);
         rc = payload_write_bytes(fp, buf, cb, err, errlen);
-        if (rc == 0) rc = iks_rows_io(fp, g->k[sl], g->rows[sl], ntok - live, live, true, buf, &hash, NULL, err, errlen);
-        if (rc == 0) rc = iks_rows_io(fp, g->v[sl], g->rows[sl], ntok - live, live, true, buf, &hash, NULL, err, errlen);
+        if (rc == 0) rc = iks_kv_io(fp, g, sl, g->k[sl], ntok - live, live, true, buf, &hash, NULL, err, errlen);
+        if (rc == 0) rc = iks_kv_io(fp, g, sl, g->v[sl], ntok - live, live, true, buf, &hash, NULL, err, errlen);
     }
     if (rc == 0) {
         uint8_t hb[8];
@@ -1088,8 +1129,8 @@ static int iks_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, ch
             hash = iks_hash_block(hash, buf, (size_t)cb);
             if (!ds4_gpu_tensor_write(g->conv[sl], 0, buf, cb)) rc = iks_fail(err, errlen, "failed to restore accelerator session tensor");
         }
-        if (rc == 0) rc = iks_rows_io(fp, g->k[sl], g->rows[sl], ntok - live, live, false, buf, &hash, &remaining, err, errlen);
-        if (rc == 0) rc = iks_rows_io(fp, g->v[sl], g->rows[sl], ntok - live, live, false, buf, &hash, &remaining, err, errlen);
+        if (rc == 0) rc = iks_kv_io(fp, g, sl, g->k[sl], ntok - live, live, false, buf, &hash, &remaining, err, errlen);
+        if (rc == 0) rc = iks_kv_io(fp, g, sl, g->v[sl], ntok - live, live, false, buf, &hash, &remaining, err, errlen);
     }
     if (rc == 0) {
         uint8_t hb[8];
