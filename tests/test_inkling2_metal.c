@@ -74,7 +74,7 @@ static void test_kv_store_nan(void) {
     CHECK(tk && tv && kc && vc && ds4_gpu_tensor_write(tk, 0, K, sizeof(K)) && ds4_gpu_tensor_write(tv, 0, V, sizeof(V)) &&
           ds4_gpu_tensor_write(kc, 0, zero, sizeof(zero)) && ds4_gpu_tensor_write(vc, 0, zero, sizeof(zero)), "alloc");
     ds4_gpu_ik_ref rk = { tk, 0 }, rv = { tv, 0 }, rkc = { kc, 0 }, rvc = { vc, 0 };
-    CHECK(ds4_gpu_ik_kv_store(rk, rv, rkc, rvc, 0, ROWS, N), "kv store dispatch");
+    CHECK(ds4_gpu_ik_kv_store(rk, rv, rkc, rvc, 0, ROWS, N, false), "kv store dispatch");
     static uint16_t hk[ROWS * 1024], hv[ROWS * 1024];
     CHECK(ds4_gpu_tensor_read(kc, 0, hk, sizeof(hk)) && ds4_gpu_tensor_read(vc, 0, hv, sizeof(hv)), "read back");
     int bad = 0, nonzero1 = 0;
@@ -120,8 +120,8 @@ static void test_attn_split_matches_plain(void) {
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
         const uint32_t p0 = cases[c][0], local = cases[c][1], rows = local ? ROWS_L : ROWS_G;
         ds4_gpu_ik_ref rq = {tq, 0}, rr = {tr, 0}, rs = {ts, 0}, rg = {tg, 0}, rk = {tk, 0}, rv = {tv, 0}, ro1 = {o1, 0}, ro2 = {o2, 0}, rp = {tp, 0}, nop = {0};
-        CHECK(ds4_gpu_ik_attn(ro1, rq, rr, rs, rg, none, rk, rv, p0, rows, local, 1, nop, 0), "plain attention dispatch");
-        CHECK(ds4_gpu_ik_attn(ro2, rq, rr, rs, rg, none, rk, rv, p0, rows, local, 1, rp, 64), "split attention dispatch");
+        CHECK(ds4_gpu_ik_attn(ro1, rq, rr, rs, rg, none, rk, rv, p0, rows, local, 1, nop, 0, false), "plain attention dispatch");
+        CHECK(ds4_gpu_ik_attn(ro2, rq, rr, rs, rg, none, rk, rv, p0, rows, local, 1, rp, 64, false), "split attention dispatch");
         float a[NH * 128], b[NH * 128];
         CHECK(ds4_gpu_tensor_read(o1, 0, a, sizeof(a)) && ds4_gpu_tensor_read(o2, 0, b, sizeof(b)), "read back");
         double worst = 0.0, mag = 0.0;
