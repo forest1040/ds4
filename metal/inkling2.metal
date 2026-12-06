@@ -1605,6 +1605,8 @@ typedef void (ikm_attn_split_t)(constant ikm_attn_split_args &a [[buffer(0)]],
                                  uint  sgi  [[simdgroup_index_in_threadgroup]],
                                  uint  lane [[thread_index_in_simdgroup]]);
 
+/* Preserve the multiply/add order for the position-major loads. The shared KV
+ * offset helper reduces decode throughput on M3 Ultra in this kernel. */
 template<bool linear, bool head_major>
 kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
                                  device const float *Q     [[buffer(1)]],
@@ -1638,7 +1640,8 @@ kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
             const uint d = p - k;
             float b = 0.0f;
             if (d < IKM_EXTENT) for (uint j = 0; j < IKM_R; j++) b = fma(r_s[j], relb[d * IKM_R + j], b);
-            device const half4 *kr = (device const half4 *)(K + ikm_kv_offset<head_major>(linear ? k : k % a.rows, g, a.rows));
+            device const half4 *kr = (device const half4 *)(K + (head_major ? ikm_kv_offset<true>(k, g, a.rows)
+                                       : (ulong)(linear ? k : k % a.rows) * IKM_HK * IKM_D + g * IKM_D));
             float dt = 0.0f;
             for (uint i = 0; i < IKM_D / 4; i++) {
                 const float4 kv = float4(kr[i]);
@@ -1668,7 +1671,8 @@ kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
         const uint nk = min(256u, kend - kb);
         #pragma clang loop unroll_count(16)
         for (uint kk = half_id; kk < nk; kk += 2)
-            acc = fma(sc[kk], (float)V[ikm_kv_offset<head_major>(linear ? kb + kk : (kb + kk) % a.rows, g, a.rows) + jj], acc);
+            acc = fma(sc[kk], (float)V[(head_major ? ikm_kv_offset<true>(kb + kk, g, a.rows)
+                                          : (ulong)(linear ? kb + kk : (kb + kk) % a.rows) * IKM_HK * IKM_D + g * IKM_D) + jj], acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (half_id == 1) accp[jj] = acc;
